@@ -6,6 +6,7 @@ import uuid
 import re
 import codecs
 import base64
+from collections import deque
 from typing import Dict, List, Optional, Tuple
 import feedparser
 from bs4 import BeautifulSoup
@@ -2948,6 +2949,16 @@ def trigger_quiz_notification():
         return {"status": "error", "message": str(e)}
 
 
+@app.post("/admin/send-debate-notification")
+def trigger_debate_notification():
+    """Manually trigger the ongoing debate FCM notification."""
+    try:
+        send_ongoing_debate_notification()
+        return {"status": "sent", "message": "Ongoing debate notification triggered."}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+
 @app.post("/admin/generate-quiz")
 def trigger_quiz_generation():
     """Run quiz generation on demand for deployment verification/recovery."""
@@ -3082,38 +3093,55 @@ def heal_database_flags():
         print(f"[ERROR]  [DB HEALING] An error occurred while calling heal_article_flags RPC: {e}")
 
 
+_recent_notified_news_urls = deque(maxlen=30)
+
+
 def send_daily_news_notification():
     """
-    Fetches the top news article and sends a push notification to users
-    via the 'daily_news' FCM topic.
+    Fetches the freshest non-repeated news headline and sends a push notification
+    to users via the 'daily_news' FCM topic (every 3 hours).
     """
-    print(f"[INFO]  [FCM] Preparing daily NEWS notification at {datetime.now().isoformat()} UTC")
+    print(f"[INFO]  [FCM] Preparing NEWS headline notification at {datetime.now().isoformat()} UTC")
     
     try:
-        # 1. Fetch content for the notification
+        # 1. Fetch recent summarized articles and pick one we haven't pushed recently
         client = supabase_client()
         res = (
             client.table("articles")
-            .select("title, summary")
+            .select("id, title, url, summary, category")
             .eq("summarized", True)
             .order("created_at", desc=True)
-            .limit(1)
+            .limit(15)
             .execute()
         )
         
-        title = "Daily Briefing Ready! Ã°Å¸â€œÂ°"
+        title = "Top News Headline"
         body = "Check out today's top stories and stay ahead."
+        article_url = ""
         
-        if res.data and len(res.data) > 0:
-            article = res.data[0]
-            if article.get("title"):
-                title = "Daily Briefing"
-                body = article["title"]
+        rows = res.data or []
+        chosen = None
+        for row in rows:
+            candidate_key = (row.get("url") or row.get("title") or "").strip()
+            if candidate_key and candidate_key not in _recent_notified_news_urls:
+                chosen = row
+                _recent_notified_news_urls.append(candidate_key)
+                break
+        if chosen is None and rows:
+            chosen = rows[0]
+
+        if chosen and chosen.get("title"):
+            category_label = (chosen.get("category") or "").strip()
+            if category_label and category_label.lower() != "general":
+                title = f"{category_label.title()} Briefing"
+            else:
+                title = "Top News Headline"
+            body = chosen["title"].strip()
+            article_url = (chosen.get("url") or "").strip()
         
         # 2. Construct the message
         # IMPORTANT: channel_id must match the channel created in the Flutter app
         # (high_importance_channel) so the notification uses max importance on Android 8+.
-        # Note: channel_id goes inside AndroidNotification, NOT AndroidConfig.
         message = messaging.Message(
             notification=messaging.Notification(
                 title=title,
@@ -3128,17 +3156,19 @@ def send_daily_news_notification():
                 ),
             ),
             data={
+                "type": "news",
                 "route": "/home",
+                "url": article_url,
             },
             topic='daily_news',
         )
         
         # 3. Send the message
         response = messaging.send(message)
-        print(f"[SUCCESS]  [FCM] Successfully sent daily NEWS notification: {response}")
+        print(f"[SUCCESS]  [FCM] Successfully sent NEWS headline notification: {response}")
         
     except Exception as e:
-        print(f"[ERROR]  [FCM] Error sending daily NEWS notification: {e}")
+        print(f"[ERROR]  [FCM] Error sending NEWS headline notification: {e}")
 
 
 def send_daily_quiz_notification():
@@ -3150,7 +3180,7 @@ def send_daily_quiz_notification():
     try:
         message = messaging.Message(
             notification=messaging.Notification(
-                title="Daily Quiz Ready! Ã°Å¸Â§Â ",
+                title="Daily Quiz Ready!",
                 body="Test your knowledge with today's questions.",
             ),
             android=messaging.AndroidConfig(
@@ -3162,6 +3192,7 @@ def send_daily_quiz_notification():
                 ),
             ),
             data={
+                "type": "quiz",
                 "route": "/quiz",
             },
             topic='daily_quiz',
@@ -3172,6 +3203,77 @@ def send_daily_quiz_notification():
         
     except Exception as e:
         print(f"[ERROR]  [FCM] Error sending daily QUIZ notification: {e}")
+
+
+def send_ongoing_debate_notification():
+    """
+    Fetches the currently active debate topic and sends a push notification
+    to users via the 'daily_debate' FCM topic.
+    """
+    print(f"[INFO]  [FCM] Preparing ongoing DEBATE notification at {datetime.now().isoformat()} UTC")
+
+    try:
+        client = supabase_client()
+        res = (
+            client.table("debate_topics")
+            .select("id, statement, debate_type, status")
+            .eq("status", "active")
+            .eq("debate_type", "main")
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+        rows = res.data or []
+        if not rows:
+            res = (
+                client.table("debate_topics")
+                .select("id, statement, debate_type, status")
+                .eq("status", "active")
+                .order("created_at", desc=True)
+                .limit(1)
+                .execute()
+            )
+            rows = res.data or []
+
+        if not rows:
+            print("[INFO]  [FCM] No active debate topic found; skipping debate notification")
+            return
+
+        debate = rows[0]
+        statement = (debate.get("statement") or "").strip()
+        if not statement:
+            body = "An active debate is live in the Debate Arena. Cast your vote!"
+        elif len(statement) <= 105:
+            body = f"{statement} — Cast your vote!"
+        else:
+            body = f"{statement[:137].rstrip()}..."
+
+        message = messaging.Message(
+            notification=messaging.Notification(
+                title="Ongoing Debate Arena",
+                body=body,
+            ),
+            android=messaging.AndroidConfig(
+                priority='high',
+                notification=messaging.AndroidNotification(
+                    icon='notification_icon',
+                    color='#FF6B35',
+                    channel_id='high_importance_channel',
+                ),
+            ),
+            data={
+                "type": "debate",
+                "route": "/debate",
+                "topic_id": str(debate.get("id", "")),
+            },
+            topic='daily_debate',
+        )
+
+        response = messaging.send(message)
+        print(f"[SUCCESS]  [FCM] Successfully sent ongoing DEBATE notification: {response}")
+
+    except Exception as e:
+        print(f"[ERROR]  [FCM] Error sending ongoing DEBATE notification: {e}")
 
 
 
@@ -3281,19 +3383,41 @@ def schedule_jobs():
             import traceback
             traceback.print_exc()
 
+    def _scheduled_debate_notification(label=""):
+        """Wrapper with full error logging for scheduled ongoing debate FCM push."""
+        try:
+            print(f"\n{'='*60}")
+            print(f"[INFO]  [SCHEDULER] Running scheduled DEBATE notification ({label}) at {datetime.utcnow().isoformat()} UTC")
+            print(f"{'='*60}")
+            send_ongoing_debate_notification()
+            print(f"[SUCCESS]  [SCHEDULER] Scheduled DEBATE notification ({label}) completed successfully")
+        except Exception as e:
+            print(f"[ERROR]  [SCHEDULER] FAILED scheduled DEBATE notification ({label}): {e}")
+            import traceback
+            traceback.print_exc()
+
+    # News headlines every 3 hours during active day:
+    # 02:30, 05:30, 08:30, 11:30, 14:30, 17:30 UTC
+    # (= 8:00 AM, 11:00 AM, 2:00 PM, 5:00 PM, 8:00 PM, 11:00 PM IST)
     scheduler.add_job(
-        lambda: _scheduled_news_notification("morning"),
-        "cron", hour=3, minute=30, id="push_notify_news_morning", replace_existing=True, timezone="UTC"
-    )
-    scheduler.add_job(
-        lambda: _scheduled_news_notification("evening"),
-        "cron", hour=13, minute=30, id="push_notify_news_evening", replace_existing=True, timezone="UTC"
+        lambda: _scheduled_news_notification("3h-headline"),
+        "cron", hour="2,5,8,11,14,17", minute=30, id="push_notify_news_headlines", replace_existing=True, timezone="UTC"
     )
 
     # Add Daily Quiz push notification job (9:30 AM IST = 04:00 UTC)
     scheduler.add_job(
         _scheduled_quiz_notification,
         "cron", hour=4, minute=0, id="push_notify_quiz", replace_existing=True, timezone="UTC"
+    )
+
+    # Ongoing Debate push notification jobs (12:30 PM IST = 07:00 UTC, 6:30 PM IST = 13:00 UTC)
+    scheduler.add_job(
+        lambda: _scheduled_debate_notification("afternoon"),
+        "cron", hour=7, minute=0, id="push_notify_debate_afternoon", replace_existing=True, timezone="UTC"
+    )
+    scheduler.add_job(
+        lambda: _scheduled_debate_notification("evening"),
+        "cron", hour=13, minute=0, id="push_notify_debate_evening", replace_existing=True, timezone="UTC"
     )
     
     scheduler.start()
